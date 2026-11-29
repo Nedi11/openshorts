@@ -13,13 +13,13 @@ from datetime import datetime, timezone
 
 import httpx
 import stripe
-from fastapi import APIRouter, Request, HTTPException
+from fastapi import APIRouter, Request, HTTPException, Response
 from pydantic import BaseModel
 from sqlalchemy import select
 
 from .config import (settings, PLAN_MINUTES, TRIAL_DAYS, SUBSCRIPTION_LOOKUP_KEYS,
                      TOPUP_LOOKUP_KEYS, new_subscriber_label)
-from . import analytics, config, database
+from . import analytics, config, database, evidence
 from .models import User, Subscription, CreditTopup, StripeEvent, SignupAttribution
 from .auth import get_current_user_required, get_session_user_required
 
@@ -129,8 +129,11 @@ async def _blocking_sub_status(user_id):
 # Endpoints
 # --------------------------------------------------------------------------- #
 @router.get("/api/billing/plans")
-async def list_plans():
+async def list_plans(response: Response):
     cat = await get_catalog()
+    # The same catalog for everyone, asked for by every pricing view: the
+    # browser may reuse it for a few minutes.
+    response.headers["Cache-Control"] = "public, max-age=300"
     return {"plans": cat["plans"], "topups": cat["topups"]}
 
 
@@ -232,6 +235,9 @@ async def create_checkout(body: CheckoutRequest, request: Request):
     # kept as the documented grandfathering mechanism.
     if mode == "subscription" and TRIAL_DAYS > 0:
         kwargs["subscription_data"] = {"trial_period_days": TRIAL_DAYS}
+    evidence.record_event(
+        user_id=user.id, email=user.email, kind="checkout", method="stripe_checkout",
+        request=request, meta={k: kwargs["metadata"][k] for k in ("plan", "kind", "minutes")})
     consent = dict(
         consent_collection={"terms_of_service": "required"},
         custom_text={"terms_of_service_acceptance": {"message": CONSENT_MESSAGE}},
@@ -396,6 +402,9 @@ async def stripe_webhook(request: Request):
             return {"ok": True, "dedup": True}
 
     await handle_event(event)
+    # A plan or a top-up may have changed: nobody's remembered snapshot stands.
+    from .auth import forget_current_user
+    forget_current_user()
 
     async with database.session() as s:
         async with s.begin():
@@ -546,6 +555,34 @@ async def _unmark_after_upgrade(user_id):
         print(f"⚠️  Could not unmark the library of {user_id} after upgrade: {e}")
 
 
+# app.py hands us ``(user_id, priority)``: move that user's waiting jobs up.
+_local_reprioritize = None
+
+
+def register_local_reprioritize(fn):
+    global _local_reprioritize
+    _local_reprioritize = fn
+
+
+async def _reprioritize_waiting_jobs(user_id, plan):
+    """A live plan dispatches at ``PLAN_PRIORITY[plan]``: the videos this user
+    already has in the queue get it too ("paid plans skip the line"). Called on
+    every live upsert, not only the free -> paid one: it is idempotent and also
+    covers an upgrade between paid plans and a renewal that arrives after the
+    period had lapsed. Top-ups do not call it: a new job of a pack buyer gets
+    no better priority either (``user.plan`` stays free), and packs never
+    promise to skip the queue. The callback reads and rewrites manifests in a
+    worker thread, off the event loop. Never raises: Stripe must get its 200."""
+    if _local_reprioritize is None or plan not in config.PLAN_PRIORITY:
+        return
+    try:
+        got = _local_reprioritize(user_id, config.PLAN_PRIORITY[plan])
+        if asyncio.iscoroutine(got):
+            await got
+    except Exception as e:
+        print(f"⚠️  Could not reprioritize the queued jobs of {user_id}: {e}")
+
+
 async def _upsert_subscription(sub_obj: dict, event_created: datetime):
     price_id = _sub_price_id(sub_obj)
     info = plan_info_for_price(price_id)
@@ -560,7 +597,16 @@ async def _upsert_subscription(sub_obj: dict, event_created: datetime):
 
     async with database.session() as s:
         async with s.begin():
-            user_id = await _user_id_for_customer(s, sub_obj.get("customer"))
+            # Lock the user, not just their subscription row: for a first
+            # subscription there is no row yet, so FOR UPDATE on it locks
+            # nothing, and Checkout's created + updated (sent within ms of each
+            # other) both INSERT, the second one hitting the UNIQUE(user_id).
+            # NO KEY UPDATE serializes webhooks of the same user without
+            # blocking inserts elsewhere that only reference users by FK.
+            user_id = (await s.execute(
+                select(User.id).where(User.stripe_customer_id == sub_obj.get("customer"))
+                .with_for_update(key_share=True)
+            )).scalar_one_or_none()
             if not user_id:
                 return
             row = (await s.execute(
@@ -628,6 +674,8 @@ async def _upsert_subscription(sub_obj: dict, event_created: datetime):
         # watermark now (cloud/videos): the upgrade modal promised exactly
         # that. Fire-and-forget: Stripe must get its 200 whatever R2 does.
         asyncio.create_task(_unmark_after_upgrade(user_id))
+    if now_status in LIVE_STATUSES:
+        await _reprioritize_waiting_jobs(user_id, plan)
     label = new_subscriber_label(now_status) if is_new_sub else None
     if label:
         from .alerts import send_admin_alert, user_ref
@@ -655,14 +703,16 @@ async def _upsert_subscription(sub_obj: dict, event_created: datetime):
             "🔻 Subscription canceled",
             f"A {plan} subscriber just canceled in the Stripe portal"
             f"{f' (reason: {feedback})' if feedback else ''}.\n"
-            f"Access continues until {end_dt:%Y-%m-%d}. Google-authed users then "
-            f"drop to the free plan (clips expire after 7 days); others keep their "
-            f"videos {VIDEO_RETENTION_GRACE_DAYS} more days before deletion.",
+            f"Access continues until {end_dt:%Y-%m-%d}, and the library is kept "
+            f"{VIDEO_RETENTION_GRACE_DAYS} more days after that. Accounts that fall "
+            f"back to the free plan then follow its 7-day clip expiry.",
         )
 
 
 async def _set_subscription_status(sub_obj: dict, status: str, event_created: datetime,
                                    only_from: frozenset | None = None):
+    """Returns ``(user_id, plan, previous_status)`` when it changed the row,
+    else None."""
     async with database.session() as s:
         async with s.begin():
             row = (await s.execute(
@@ -676,8 +726,10 @@ async def _set_subscription_status(sub_obj: dict, status: str, event_created: da
                 return
             if only_from is not None and row.status not in only_from:
                 return
+            prev = row.status
             row.status = status
             row.last_event_at = event_created
+            return row.user_id, row.plan, prev
 
 
 def _invoice_subscription_id(invoice_obj: dict) -> str | None:
@@ -708,8 +760,17 @@ async def _set_subscription_status_by_invoice(invoice_obj: dict, status: str, ev
         return
     if status == "past_due" and invoice_obj.get("billing_reason") == "subscription_create":
         return
-    await _set_subscription_status({"id": sub_id}, status, event_created,
-                                   only_from=_INVOICE_STATUS_FROM[status])
+    changed = await _set_subscription_status({"id": sub_id}, status, event_created,
+                                             only_from=_INVOICE_STATUS_FROM[status])
+    if changed and status in LIVE_STATUSES:
+        # Paying a past_due/unpaid invoice is a renewal after a lapse: while it
+        # lapsed new jobs were queued and rendered as free, so the same promise
+        # as a new subscription applies (subscription.updated may come later,
+        # or not at all for this transition).
+        user_id, plan, prev = changed
+        if became_live(prev, status):
+            asyncio.create_task(_unmark_after_upgrade(user_id))
+        await _reprioritize_waiting_jobs(user_id, plan)
 
 
 async def _notify_invoice_paid(invoice_obj: dict):

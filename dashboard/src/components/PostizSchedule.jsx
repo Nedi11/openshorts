@@ -45,6 +45,9 @@ export default function PostizSchedule({ jobId, filename, caption, disabled = fa
       .catch(e => { if (!cancelled) setError(e.message); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
+    // Reload only when the dialog opens or the clip changes (query follows
+    // jobId/filename); a caption edit while open must not reset the text.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, jobId, filename]);
 
   async function submit(e) {

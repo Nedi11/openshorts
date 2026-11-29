@@ -1,10 +1,19 @@
+import os
+# OpenCV sizes its video decoder to every core, and a seek + read then decodes
+# as many frames past the one asked as it has threads, on top of the pool's own
+# overhead: the layout checks' samples cost twice the CPU for the same frames
+# (benched 23-nov-2026: 55 CPU-s against 27 at four threads, 7 s against 8 on
+# the clock). Read when cv2 opens a file, so it is set before the import.
+os.environ.setdefault("OPENCV_FFMPEG_THREADS", "4")
 import time
 import cv2
 import subprocess
+import signal
 import shutil
 import argparse
 import re
 import sys
+import contextlib
 import threading
 import unicodedata
 import uuid
@@ -31,15 +40,18 @@ import mediapipe as mp
 from google import genai
 from google.genai import types as genai_types
 
+import clean_twin
 import frame_sampler
 import gpu_decode
 import gemini_worker
 import hook_grounding
 import layout_picker
 import llm_backend
+import yt_account
 import twitch_signals
 from clip_selection import (build_transcript_windows, clip_count_targets,
                             clip_duration_bounds, dedupe_overlapping,
+                            detail_plan, vision_targets,
                             score_batches, shortlist_target,
                             snap_clip_to_words, trim_to_best,
                             vision_segments)
@@ -598,55 +610,57 @@ def analyze_scenes_strategy(video_path, scenes):
     if not cap.isOpened():
         return ['TRACK'] * len(scenes)
 
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
 
-    # Every scene's samples first, then one forward pass over the clip
-    # (frame_sampler): same frames, same detector calls in the same order.
-    plan = []
-    for si, (start, end) in enumerate(scenes):
-        s_f, e_f = start.get_frames(), end.get_frames()
-        # Sample 5 frames spread across the scene, clamped inside it (the old
-        # start+5/end-5 samples landed outside scenes shorter than ~10 frames).
-        margin = min(2, max(0, (e_f - s_f - 1) // 2))
-        frames_to_check = sorted(set(
-            int(round(f)) for f in np.linspace(s_f + margin, e_f - 1 - margin, 5)
-        ))
-        plan.extend((si, f_idx) for f_idx in frames_to_check)
+        # Every scene's samples first, then one forward pass over the clip
+        # (frame_sampler): same frames, same detector calls in the same order.
+        plan = []
+        for si, (start, end) in enumerate(scenes):
+            s_f, e_f = start.get_frames(), end.get_frames()
+            # Sample 5 frames spread across the scene, clamped inside it (the old
+            # start+5/end-5 samples landed outside scenes shorter than ~10 frames).
+            margin = min(2, max(0, (e_f - s_f - 1) // 2))
+            frames_to_check = sorted(set(
+                int(round(f)) for f in np.linspace(s_f + margin, e_f - 1 - margin, 5)
+            ))
+            plan.extend((si, f_idx) for f_idx in frames_to_check)
 
-    counts_per_scene = [[] for _ in scenes]
-    frames = frame_sampler.read_at_path(video_path, cap, [f_idx for _si, f_idx in plan])
-    for (si, _f_idx), frame in tqdm(zip(plan, frames), total=len(plan),
-                                    desc="   Analyzing Scenes"):
-        if frame is None:
-            continue
+        counts_per_scene = [[] for _ in scenes]
+        frames = frame_sampler.read_at_path(video_path, cap, [f_idx for _si, f_idx in plan])
+        for (si, _f_idx), frame in tqdm(zip(plan, frames), total=len(plan),
+                                        desc="   Analyzing Scenes"):
+            if frame is None:
+                continue
 
-        # Near-black frames (fades, cut-to-black) carry no faces and used
-        # to drag single-person scenes into GENERAL. Skip them.
-        if frame.mean() < 16:
-            continue
+            # Near-black frames (fades, cut-to-black) carry no faces and used
+            # to drag single-person scenes into GENERAL. Skip them.
+            if frame.mean() < 16:
+                continue
 
-        # Detect faces
-        candidates = detect_face_candidates(frame)
-        counts_per_scene[si].append(len(candidates))
+            # Detect faces
+            candidates = detect_face_candidates(frame)
+            counts_per_scene[si].append(len(candidates))
 
-    for face_counts in counts_per_scene:
-        # Decision Logic
-        if not face_counts:
-            avg_faces = 0
-        else:
-            avg_faces = sum(face_counts) / len(face_counts)
+        for face_counts in counts_per_scene:
+            # Decision Logic
+            if not face_counts:
+                avg_faces = 0
+            else:
+                avg_faces = sum(face_counts) / len(face_counts)
 
-        # Strategy:
-        # 0 faces -> GENERAL (Landscape/B-roll)
-        # 1 face -> TRACK
-        # > 1.2 faces -> GENERAL (Group)
+            # Strategy:
+            # 0 faces -> GENERAL (Landscape/B-roll)
+            # 1 face -> TRACK
+            # > 1.2 faces -> GENERAL (Group)
 
-        if avg_faces > 1.2 or avg_faces < 0.5:
-            strategies.append('GENERAL')
-        else:
-            strategies.append('TRACK')
+            if avg_faces > 1.2 or avg_faces < 0.5:
+                strategies.append('GENERAL')
+            else:
+                strategies.append('TRACK')
 
-    cap.release()
+    finally:
+        cap.release()
 
     # Hysteresis: a short scene whose two neighbors agree on the opposite
     # strategy is almost always a sampling miss (profile face, insert shot).
@@ -724,6 +738,196 @@ def is_youtube_url(url):
     return host.endswith(("youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com"))
 
 
+# A ranged download is ffmpeg reading each stream in one long HTTP request
+# (yt-dlp hands it the range). A connection dropped mid-stream ends the input
+# with "Error during demuxing: Input/output error", ffmpeg still exits 0 and
+# the attempt "succeeds" with the first minutes only: the file is measured
+# against its range instead (``ranged_cut_short``). ffmpeg is NOT told to
+# reconnect: a stream the site keeps ending comes back a few MB at a time, at
+# a fraction of playback speed, and the fetch then holds the job, and the
+# worker waiting for its source, for the best part of an hour.
+#
+# A ranged file this much shorter than the range it asked for was cut short.
+RANGED_SHORTFALL_SECONDS = 90.0
+
+
+class RangedDownloadCutShort(RuntimeError):
+    """A ranged download ended well before its range: the stream dropped."""
+
+
+def ranged_cut_short(got_seconds, want_seconds) -> bool:
+    """True when a ranged download of ``want_seconds`` produced clearly less.
+    Unknown lengths (None/0) are never called short."""
+    try:
+        got, want = float(got_seconds or 0), float(want_seconds or 0)
+    except (TypeError, ValueError):
+        return False
+    return got > 0 and want > 0 and got + RANGED_SHORTFALL_SECONDS < want
+
+
+def _media_seconds(path):
+    """The container's duration in seconds via ffprobe, or None."""
+    try:
+        out = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", path],
+            stderr=subprocess.DEVNULL, timeout=60)
+        return float(out.decode().strip() or 0) or None
+    except Exception:
+        return None
+
+
+# How long a ranged fetch may last, and how slowly it may come in, before it
+# is ended and the part that came in is kept. The site paces some of those
+# long reads to a fraction of playback speed: a 20-minute range then takes
+# the best part of an hour, and each such fetch holds a slot here and the
+# worker waiting for its source, so the slow ones pile up until nothing else
+# is prepared. 0 turns a limit off.
+def _seconds_env(name, default):
+    try:
+        return max(0.0, float(os.environ.get(name, "").strip() or default))
+    except ValueError:
+        return float(default)
+
+
+RANGED_FETCH_MAX_SECONDS = _seconds_env("RANGED_FETCH_MAX_SECONDS", 300.0)
+RANGED_FETCH_MIN_KBPS = _seconds_env("RANGED_FETCH_MIN_KBPS", 100.0)
+RANGED_FETCH_WINDOW_SECONDS = 60.0
+RANGED_FETCH_GRACE_SECONDS = 90.0
+
+
+def _own_ffmpeg(marker):
+    """Pids of this process's ffmpeg children whose command line holds
+    ``marker`` (the job's directory). Linux only: [] anywhere else."""
+    found = []
+    me = os.getpid()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return found
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "rb") as f:
+                stat = f.read().decode("utf-8", "replace")
+            # "pid (comm) state ppid ...": comm may hold spaces and brackets.
+            if int(stat.rsplit(")", 1)[1].split()[1]) != me:
+                continue
+            with open(f"/proc/{name}/cmdline", "rb") as f:
+                argv = f.read().split(b"\0")
+        except (OSError, ValueError, IndexError):
+            continue
+        if (argv and os.path.basename(argv[0]).startswith(b"ffmpeg")
+                and any(marker.encode() in a for a in argv)):
+            found.append(int(name))
+    return found
+
+
+class RangedFetchGuard:
+    """Ends a ranged fetch that lasts too long or comes in too slowly.
+
+    ffmpeg is interrupted, not killed: it closes the file it was writing, so
+    the part that came in is a whole video, checked like one whose stream
+    dropped. Fail-open: with nothing to measure or nobody to stop, the fetch
+    runs as it always did."""
+
+    def __init__(self, directory, max_seconds=None, min_kbps=None, clock=time.monotonic):
+        self.directory = directory
+        self.max_seconds = RANGED_FETCH_MAX_SECONDS if max_seconds is None else max_seconds
+        self.min_kbps = RANGED_FETCH_MIN_KBPS if min_kbps is None else min_kbps
+        self.clock = clock
+        self.fired = None                # why it ended the fetch, once it did
+        self._samples = []               # (seconds since the start, bytes on disk)
+        self._done = threading.Event()
+        self._thread = None
+
+    def _size(self):
+        total = 0
+        try:
+            for name in os.listdir(self.directory):
+                if name.endswith(".part"):
+                    total += os.path.getsize(os.path.join(self.directory, name))
+        except OSError:
+            pass
+        return total
+
+    def verdict(self, elapsed, size):
+        """Why the fetch must end now, or None. ``size``: bytes on disk."""
+        self._samples.append((elapsed, size))
+        if self.max_seconds and elapsed >= self.max_seconds:
+            return f"still fetching after {elapsed:.0f}s"
+        if not self.min_kbps or elapsed < RANGED_FETCH_GRACE_SECONDS:
+            return None
+        # The oldest sample inside the window, against now.
+        then = [x for x in self._samples if elapsed - x[0] <= RANGED_FETCH_WINDOW_SECONDS][0]
+        span = elapsed - then[0]
+        if span < RANGED_FETCH_WINDOW_SECONDS * 0.75:
+            return None
+        rate = (size - then[1]) / 1024.0 / span
+        if rate < self.min_kbps:
+            return f"coming in at {rate:.0f} KB/s"
+        return None
+
+    def _stop_ffmpeg(self):
+        pids = _own_ffmpeg(self.directory)
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGINT)
+            except OSError:
+                pass
+        return pids
+
+    def _run(self):
+        start = self.clock()
+        while not self._done.wait(5.0):
+            why = self.verdict(self.clock() - start, self._size())
+            if why is None:
+                continue
+            if not self._stop_ffmpeg():
+                continue                 # nobody to stop (yet): look again
+            self.fired = why
+            print(f"⏱️ Ranged fetch {why}: ending it and keeping what came in.", flush=True)
+            # One that ignores the interrupt is killed: the attempt then fails
+            # like any other and the next route is tried.
+            if not self._done.wait(30.0):
+                for pid in _own_ffmpeg(self.directory):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+            return
+
+    def __enter__(self):
+        if self.max_seconds or self.min_kbps:
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._done.set()
+        return False
+
+
+def exit_refused(err) -> bool:
+    """A proxy answered the CONNECT itself with a refusal (a provider that does
+    not carry that site, an ACL): the site was never reached, so the failure
+    says nothing about the video and another exit may open the tunnel."""
+    e = str(err or "").lower()
+    return "tunnel connection failed" in e
+
+
+def transient_connection(err) -> bool:
+    """The connection never came up (no route for the address family the
+    resolver picked, a reset, a name that did not resolve that second): the
+    same request a moment later usually goes through."""
+    e = str(err or "").lower()
+    return any(k in e for k in (
+        "network is unreachable", "failed to establish a new connection",
+        "connection reset", "temporary failure in name resolution",
+        "name or service not known", "remote end closed connection"))
+
+
 def plan_download_attempts(direct_first, statics, paid, have_hd, youtube=True,
                            skip_statics=False):
     """Ordered (label, capped, proxy) download plan — pure, unit-tested.
@@ -735,8 +939,10 @@ def plan_download_attempts(direct_first, statics, paid, have_hd, youtube=True,
     would only add latency and more hits on IPs YouTube is scoring. Ignored
     without a paid proxy: the statics are then all there is.
 
-    ``youtube=False`` (a direct file URL): the server's own IP first, then one
-    static proxy as the only fallback; the paid per-GB proxy is never used.
+    ``youtube=False`` (a direct file URL, another site): the server's own IP
+    first, then the static proxies; the paid per-GB proxy is never used. The
+    caller stops at the first static that reaches the site: the next one is
+    only for an exit that refuses the tunnel (``exit_refused``).
 
     Cheapest bandwidth first: the server's own IP, then the flat-rate static
     ISP proxies (uncapped 1080p, free bytes), then the per-GB paid proxy
@@ -745,8 +951,8 @@ def plan_download_attempts(direct_first, statics, paid, have_hd, youtube=True,
     ``capped`` marks attempts whose bytes are billed per GB."""
     if not youtube:
         plan = [('direct', False, None)]
-        if statics:
-            plan.append(('static-fallback', False, statics[0]))
+        for i, static in enumerate(statics):
+            plan.append(('static-fallback' + (str(i + 1) if i else ''), False, static))
         return plan
     if skip_statics and paid:
         statics, direct_first = [], False
@@ -876,6 +1082,10 @@ def cap_source_duration(input_video, max_minutes, safety=False, start_seconds=0.
     raise RuntimeError(f"could not cut the source to its first {float(max_minutes):g} minutes")
 
 
+AGE_RESTRICTED_MESSAGE = ("This video is age-restricted on YouTube and could not be "
+                          "opened. Download it and upload the file instead.")
+
+
 def _content_block(error_text):
     """User-facing reason when the VIDEO (not the network) can't be fetched."""
     t = error_text.lower()
@@ -888,18 +1098,88 @@ def _content_block(error_text):
 
 
 def download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
-                           cap_minutes=None, route_out=None):
+                           cap_minutes=None, route_out=None, use_cache=False):
     """Download ``url`` with only public addresses resolvable (ssrf_guard): the
     checked URL is not the only one yt-dlp talks to (redirects, URLs read out
     of an extracted page, a DNS answer that changes after the check)."""
     import ssrf_guard
-    with ssrf_guard.guarded():
-        return _download_youtube_video(url, output_dir, on_audio=on_audio, allow_paid=allow_paid,
-                                       cap_minutes=cap_minutes, route_out=route_out)
+    import source_cache
+    # A YouTube video another job downloaded whole in the last hours is taken
+    # from the download cache: no YouTube request, no account spent
+    # (source_cache.py). Only for a job process (``use_cache``): a miss can
+    # wait minutes for another job's download of the same video, which an
+    # in-process caller on a shared executor must not; nor with a cap, which
+    # expects the fetch itself to stop there.
+    cacheable = (use_cache and cap_minutes is None and source_cache.enabled()
+                 and bool(source_cache.video_id(url)))
+    if not cacheable:
+        with ssrf_guard.guarded():
+            return _download_youtube_video(url, output_dir, on_audio=on_audio,
+                                           allow_paid=allow_paid, cap_minutes=cap_minutes,
+                                           route_out=route_out, may_wait=use_cache)
+    hit = source_cache.fetch(url, output_dir)
+    if hit is None:
+        with source_cache.claim(url):
+            # The job we waited for may have just stored it.
+            hit = source_cache.fetch(url, output_dir)
+            if hit is None:
+                route = route_out if isinstance(route_out, dict) else {}
+                with ssrf_guard.guarded():
+                    path, title = _download_youtube_video(
+                        url, output_dir, on_audio=on_audio, allow_paid=allow_paid,
+                        cap_minutes=cap_minutes, route_out=route, may_wait=True)
+                if source_cache.is_whole_free_download(route):
+                    source_cache.store(url, path, title)
+                return path, title
+    route = {"winner": "cache", "paid_bytes": 0, "attempts": []}
+    if isinstance(route_out, dict):
+        route_out.update(route)
+    print("PROXY_ROUTE=" + json.dumps(route, ensure_ascii=False))
+    return hit
+
+
+
+def _stored_extraction(url, attempts, paid_proxy, need_seconds=0):
+    """``(label, extractor args, format, proxy, cookies, info)``: the attempt
+    that can download from the extraction this video's probe kept
+    (``source_cache.info_get``), or None.
+
+    The same exit as the probe (media links are bound to the address that
+    asked for them), the same client list, and never the per-GB proxy.
+    ``need_seconds``: how long the links must still live past the usual
+    margin (the length of a ranged fetch). The attempt comes back without the
+    cookies: nothing in it is a request of the account. What
+    comes back is yt-dlp's own result, written by this host's probe into a
+    dot directory nothing else writes."""
+    try:
+        import source_cache
+        if not is_youtube_url(url):
+            return None
+        kept = source_cache.info_get(url, need_seconds=need_seconds)
+        if not kept:
+            return None
+        want = json.dumps(kept.get("args"), sort_keys=True)
+        for label, ea, fmt, proxy, cookies in attempts:
+            if paid_proxy and proxy == paid_proxy:
+                continue
+            if (source_cache.route_key(proxy) == kept["route"]
+                    and json.dumps(ea, sort_keys=True) == want):
+                return label, ea, fmt, proxy, False, kept["info"]
+    except Exception:
+        pass
+    return None
+
+
+def _forget_extraction(url):
+    try:
+        import source_cache
+        source_cache.info_drop(url)
+    except Exception:
+        pass
 
 
 def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
-                            cap_minutes=None, route_out=None):
+                            cap_minutes=None, route_out=None, may_wait=False):
     """
     Downloads a YouTube video using yt-dlp.
     Returns the path to the downloaded video and the video title.
@@ -933,22 +1213,22 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     print("📥 Downloading video from YouTube...")
     step_start_time = time.time()
 
-    cookies_path = '/app/cookies.txt'
-    cookies_env = os.environ.get("YOUTUBE_COOKIES")
-    if cookies_env:
-        print("🍪 Found YOUTUBE_COOKIES env var, creating cookies file inside container...")
-        try:
-            with open(cookies_path, 'w') as f:
-                f.write(cookies_env)
-            if os.path.exists(cookies_path):
-                 # Never print file CONTENT here: with a headerless cookies
-                 # blob this would leak live YouTube session cookies to logs.
-                 print(f"   Debug: Cookies file created. Size: {os.path.getsize(cookies_path)} bytes")
-        except Exception as e:
-            print(f"⚠️ Failed to write cookies file: {e}")
-            cookies_path = None
+    # The account this video uses (one of YOUTUBE_COOKIES, YOUTUBE_COOKIES_2,
+    # ...), as a private cookie file. Never print its CONTENT: it is a live
+    # YouTube session.
+    # With every account resting, a job's download waits for one to wake
+    # instead of asking a limited one again (yt_account.REST_WAIT). Not a
+    # download that runs inside the API (``may_wait`` False): its caller is
+    # somebody waiting on a request.
+    if may_wait and is_youtube_url(url):
+        yt_account.wait_for_awake(say=lambda left: print(
+            f"⏳ Every YouTube account is resting: waiting up to {left / 60:.0f} min for one."))
+    yt_session = yt_account.Session()
+    cookies_path = yt_session.path
+    if cookies_path:
+        print(f"🍪 Using YouTube account {yt_session.account + 1} of "
+              f"{len(yt_account.accounts())}.")
     else:
-        cookies_path = None
         print("⚠️ YOUTUBE_COOKIES env var not found.")
     
     # Optional HTTP proxy. Set PROXY_URL to route downloads through it; unset
@@ -966,8 +1246,13 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     _statics = [p.strip() for p in
                 os.environ.get("STATIC_PROXY_URLS", "").split(",") if p.strip()]
     if _statics:
-        import random as _random
-        k = _random.randrange(len(_statics))
+        # The account's own exit first (yt_account.home_exit): each account
+        # leaves through the same address every time. With no account, any.
+        if cookies_path:
+            k = yt_account.home_exit(yt_session.account, len(_statics))
+        else:
+            import random as _random
+            k = _random.randrange(len(_statics))
         _statics = _statics[k:] + _statics[:k]
         print(f"🌐 {len(_statics)} static ISP proxies configured.")
 
@@ -1004,6 +1289,10 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     def _base_opts(extractor_args, proxy, cookies=True):
         return {
             'quiet': False, 'verbose': True, 'no_warnings': False,
+            # No progress lines: one per update of every download filled the
+            # API log, rotating it away within minutes. The start, the
+            # "Download completed" line, errors and retries still print.
+            'noprogress': True,
             'cookiefile': cookies_path if (cookies and cookies_path) else None,
             'proxy': proxy, 'socket_timeout': 30, 'retries': 10, 'fragment_retries': 10,
             'nocheckcertificate': True, 'cachedir': False,
@@ -1086,14 +1375,21 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
             print(f"   ℹ️ Early audio skipped ({type(e).__name__}: {e}) — "
                   f"transcribing once the video is in.")
 
-    def _attempt(extractor_args, fmt, proxy, cookies=True):
+    def _attempt(extractor_args, fmt, proxy, cookies=True, info=None):
         _dl_bytes["total"] = 0
         _dl_bytes["partial"] = 0
         # Extracted ONCE, unprocessed, and handed to the download below: a
         # plain ydl.download([url]) ran the whole extraction again (player
         # clients, API JSON, m3u8), 4-9 s of round trips per attempt.
-        with yt_dlp.YoutubeDL(_base_opts(extractor_args, proxy, cookies)) as ydl:
-            info = ydl.extract_info(url, download=False, process=False)
+        # An extraction that sends the account's cookies takes one of the
+        # account's slots and keeps its distance from the previous one
+        # (yt_account): the account's request budget is shared by every job.
+        # ``info``: the extraction the probe of this video left behind
+        # (_stored_extraction): nothing is asked of YouTube but the media.
+        if info is None:
+            with (yt_session.request() if (cookies and cookies_path) else contextlib.nullcontext()):
+                with yt_dlp.YoutubeDL(_base_opts(extractor_args, proxy, cookies)) as ydl:
+                    info = ydl.extract_info(url, download=False, process=False)
         # Media URLs another program will fetch (ffmpeg on a ranged or HLS
         # download) resolve outside the Python guard: check them here. YouTube's
         # own CDN hosts are skipped (dozens of them, never internal).
@@ -1128,16 +1424,48 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
             'merge_output_format': 'mp4', 'overwrites': True,
             'progress_hooks': [_progress_hook],
         }
+        _dl_bytes["ranged"] = ranged
+        # What a ranged fetch must bring back: the whole range when the source
+        # is known to be longer (always, when ranged with a duration).
+        _dl_bytes["want_seconds"] = (_range_cap if ranged and info.get('duration') else 0)
         if ranged:
             from yt_dlp.utils import download_range_func
             dl_opts['download_ranges'] = download_range_func(None, [(0, _range_cap)])
             print(f"✂️ Source is {'of unknown length' if not info.get('duration') else 'longer than the paid minutes'}"
                   f": downloading only the first {_range_cap / 60:.0f} min.")
-        with yt_dlp.YoutubeDL(dl_opts) as ydl:
-            if info.get('_type', 'video') == 'video' and info.get('formats'):
-                ydl.process_ie_result(info, download=True)
-            else:
-                ydl.download([url])
+        guard = RangedFetchGuard(output_dir) if ranged else None
+        final = os.path.join(output_dir, f'{sanitized}.mp4')
+        try:
+            with (guard or contextlib.nullcontext()), yt_dlp.YoutubeDL(dl_opts) as ydl:
+                if info.get('_type', 'video') == 'video' and info.get('formats'):
+                    ydl.process_ie_result(info, download=True)
+                else:
+                    ydl.download([url])
+        except Exception:
+            if not (guard and guard.fired):
+                raise
+            # Ended by the guard: ffmpeg closed the file under its working
+            # name, and to yt-dlp that is a failed download.
+            if not os.path.exists(final) and os.path.exists(final + ".part"):
+                os.replace(final + ".part", final)
+            # yt-dlp counted nothing for a download it calls failed: what is
+            # on disk came through this route (the per-GB ledger reads it).
+            if os.path.exists(final) and not (_dl_bytes["total"] + _dl_bytes["partial"]):
+                _dl_bytes["total"] = os.path.getsize(final)
+        slow = bool(guard and guard.fired)
+        want = _dl_bytes.get("want_seconds") or 0
+        if want or slow:
+            got = _media_seconds(final)
+            if slow and not got:
+                raise RuntimeError(f"Ranged fetch ended ({guard.fired}) with nothing usable")
+            if slow or ranged_cut_short(got, want):
+                err = RangedDownloadCutShort(
+                    f"Ranged download cut short: {got:.0f}s of {want:.0f}s"
+                    + (f" ({guard.fired})" if slow else ""))
+                err.sanitized = sanitized
+                # Fetched again, a slow one is slow again: it is kept at once.
+                err.slow = slow
+                raise err
         return sanitized
 
     # DIRECT_FIRST=1: try the server's own IP before spending proxy bandwidth.
@@ -1169,7 +1497,8 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
             _direct_first, _statics, _proxy, bool(hd_args), youtube=is_youtube_url(url),
             skip_statics=_skip_statics)
     ]
-    if not is_youtube_url(url):
+    youtube = is_youtube_url(url)
+    if not youtube:
         print("🌐 Direct file URL: downloading from the server's own IP (no proxy).")
 
     sanitized_title = None
@@ -1179,7 +1508,60 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     # below so app.py can keep a durable trail of WHY a job reached the paid
     # proxy (the container log rotates within the hour; see cloud/proxy_ledger).
     attempt_log = []
+    # The probe of this video asked YouTube the same question minutes ago and
+    # kept the answer (source_cache.info_put): downloading from it spends no
+    # request of a YouTube account. Only on the route that asked (media links
+    # are bound to its address) and with the same client list; when it does
+    # not work the attempts below run as if it had never been there.
+    short_before = False
+    stored = _stored_extraction(url, attempts, _proxy, need_seconds=_range_cap or 0)
+    if stored is not None:
+        label, ea, fmt, proxy, cookies, info = stored
+        try:
+            print(f"📥 Download attempt: {label} (extraction reused)")
+            sanitized_title = _attempt(ea, fmt, proxy, cookies, info=info)
+            attempt_log.append({"label": label, "ok": True, "paid": False, "reused": True,
+                                "bytes": _dl_bytes["total"] + _dl_bytes["partial"]})
+            print(f"✅ Download succeeded ({label}).")
+        except Exception as e:
+            # A cut-short range counts as this route's first try: the next
+            # attempt keeps what it gets (at most two long ranged fetches).
+            short_before = isinstance(e, RangedDownloadCutShort)
+            _forget_extraction(url)
+            if getattr(e, "slow", False):
+                # Ended for being slow: the part that came in is kept.
+                sanitized_title = e.sanitized
+                attempt_log.append({"label": label, "ok": True, "short": True, "slow": True,
+                                    "paid": False, "reused": True,
+                                    "bytes": _dl_bytes["total"] + _dl_bytes["partial"]})
+                print(f"⚠️  {e}: keeping the part that came in ({label}).")
+            else:
+                attempt_log.append({"label": label, "ok": False, "paid": False, "reused": True,
+                                    "bytes": _dl_bytes["total"] + _dl_bytes["partial"],
+                                    "error": str(e)[:300]})
+                print(f"⚠️  The reused extraction did not download ({str(e)[:160]}): asking YouTube again.")
+                sanitized_title = None
+    account_limited = False
+    # Age-restricted: every account tried said no (or nobody is signed in).
+    age_refused = False
+    skip_told = False
     for label, ea, fmt, proxy, cookies in attempts:
+        if sanitized_title is not None:
+            break                 # the reused extraction already has the file
+        if cookies and cookies_path and yt_session.spent:
+            # YouTube said twice for this video (or, during a cooldown, to
+            # everybody) that the account is limited: one more request with
+            # its cookies gets the same answer and counts against the account
+            # again. One answer is not enough to stop: the limit is often on
+            # one exit IP only, and the next static route gets the video.
+            if not skip_told:
+                print("⏳ The YouTube account is limited: skipping the rest of "
+                      "the attempts that use it.")
+                skip_told = True
+            account_limited = True
+            attempt_log.append({"label": label, "ok": False, "bytes": 0, "paid": False,
+                                "error": "skipped: the YouTube account is cooling down"})
+            continue
         # A 403 on the media fetch is usually transient: the googlevideo URL is
         # bound to the IP that extracted it, and the residential proxy rotates
         # its exit IP between requests. Retrying re-extracts and usually lands
@@ -1188,6 +1570,8 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
             try:
                 print(f"📥 Download attempt: {label}" + (f" (retry {retry})" if retry else ""))
                 sanitized_title = _attempt(ea, fmt, proxy, cookies)
+                if cookies and cookies_path:
+                    yt_session.ok()
                 # Only bytes through the PER-GB proxy cost money; direct and
                 # the flat-rate static proxies are free bandwidth for the
                 # monthly counter's purposes.
@@ -1198,21 +1582,77 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
                 print(f"✅ Download succeeded ({label}).")
                 break
             except Exception as e:
+                slow = getattr(e, "slow", False)
+                if isinstance(e, RangedDownloadCutShort) and (retry == 1 or short_before or slow):
+                    # Cut short twice on this route, or ended for being slow:
+                    # keep what came in rather than walk the other routes (and
+                    # the per-GB proxy) for a range. The job is billed for the
+                    # source it got (app.py).
+                    sanitized_title = e.sanitized
+                    used_proxy = proxy is not None and proxy == _proxy
+                    entry = {"label": label, "ok": True, "short": True,
+                             "bytes": _dl_bytes["total"] + _dl_bytes["partial"],
+                             "paid": used_proxy}
+                    if slow:
+                        entry["slow"] = True
+                    attempt_log.append(entry)
+                    print(f"⚠️  {e}{'' if slow else ' again'}: keeping the part that came in ({label}).")
+                    break
                 last_err = e
                 attempt_log.append({"label": label, "ok": False,
                                     "bytes": _dl_bytes["total"] + _dl_bytes["partial"],
                                     "paid": proxy is not None and proxy == _proxy,
                                     "error": str(e)[:300]})
                 print(f"⚠️  Download attempt '{label}' failed: {str(e)[:200]}")
-                retryable = '403' in str(e) or 'Forbidden' in str(e)
+                if cookies and yt_account.is_rate_limit(str(e)):
+                    account_limited = True
+                    if yt_session.limited():
+                        print(f"🔁 Moving this video to YouTube account "
+                              f"{yt_session.account + 1}.")
+                    break       # not again on this route; the next one may differ
+                if yt_account.is_age_gate(str(e)):
+                    # Age-restricted, and this account is not age-verified
+                    # (or nobody is signed in). Another account may be: the
+                    # next route uses it. With none left, no other route or
+                    # proxy can help: the video is the problem.
+                    if cookies and cookies_path and yt_session.age_gated():
+                        print(f"🔞 Age-restricted video: moving it to YouTube account "
+                              f"{yt_session.account + 1}.")
+                    else:
+                        age_refused = True
+                    break
+                if cookies and cookies_path and yt_account.is_drm(str(e)):
+                    # Protected formats only: that is what YouTube serves
+                    # some accounts for every video. Another account gets
+                    # this one on the next route; with none left the video
+                    # is protected for everybody and the attempts go on.
+                    if yt_session.drm_refused():
+                        print(f"🔁 YouTube serves this account protected formats: moving "
+                              f"the video to YouTube account {yt_session.account + 1}.")
+                        break
+                # An exit that refuses the tunnel answers the same a second
+                # time: the next route is the retry. A connection that never
+                # came up on a site without a paid route is worth one more go.
+                retryable = (('403' in str(e) or 'Forbidden' in str(e))
+                             and not exit_refused(e)) or (
+                                 not youtube and transient_connection(e)) or (
+                                 isinstance(e, RangedDownloadCutShort))
                 if not retryable or retry == 1:
                     break
                 time.sleep(3)
         if sanitized_title is not None:
             break
+        if (not youtube and proxy is not None and last_err is not None
+                and not exit_refused(last_err)):
+            # This exit reached the site and the download still failed:
+            # another exit gets the same answer. Only a refused tunnel moves
+            # on to the next static.
+            break
         # The video itself is off limits: another route (or the paid proxy)
         # cannot change that, so stop instead of spending every attempt.
         if last_err is not None and _content_block(str(last_err)):
+            break
+        if age_refused:
             break
 
     if sanitized_title is None and isinstance(route_out, dict):
@@ -1223,6 +1663,20 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
     if sanitized_title is None and last_err is not None and _content_block(str(last_err)):
         print(f"❌ {_content_block(str(last_err))}")
         raise last_err
+
+    if sanitized_title is None and age_refused and not account_limited:
+        # Not while an account was only rate-limited: that one may be
+        # age-verified, and the job is retried after the cooldown below.
+        print(f"❌ {AGE_RESTRICTED_MESSAGE}")
+        raise last_err
+
+    if sanitized_title is None and account_limited:
+        # Not the video's fault and not worth a failure: app.py puts the job
+        # back in line once the cooldown is over (consumed there, like
+        # PROXY_BYTES; never shown to the user).
+        print(f"YT_ACCOUNT_LIMITED {yt_account.cooling_down():.0f}", flush=True)
+        if last_err is None:      # every attempt needed the account
+            last_err = RuntimeError("The YouTube account is rate-limited by YouTube.")
 
     if sanitized_title is None:
         import sys
@@ -1255,6 +1709,8 @@ Technical Details: {str(last_err)}
         "winner": attempt_log[-1]["label"] if attempt_log and attempt_log[-1].get("ok") else None,
         "paid_bytes": paid_bytes,
         "attempts": attempt_log,
+        # Only the paid minutes were fetched: not the whole source.
+        "ranged": bool(_dl_bytes.get("ranged")),
     }
     if isinstance(route_out, dict):
         route_out.update(route)
@@ -1286,7 +1742,7 @@ def finalize_clip_passthrough(input_video, final_output_video):
 
 
 def auto_caption_clip(clip_path, transcript, clip_start, clip_end, split_ranges=None,
-                      plan_only=False, mark=False, clip=None):
+                      plan_only=False, mark=False, clip=None, style=None):
     """Burn the default caption style onto a finished clip.
 
     ``split_ranges``: (start, end) stretches, in clip seconds, rendered with
@@ -1308,10 +1764,13 @@ def auto_caption_clip(clip_path, transcript, clip_start, clip_end, split_ranges=
     problem must never cost the user the clip they already paid for).
 
     ``plan_only`` writes the .ass but burns nothing: returns (vf,
-    generation_id) for auto_hook_clip to burn in the same pass as the hook.
+    generation_id, ass path) for auto_hook_clip to burn in the same pass as
+    the hook.
 
     ``mark`` (free plan): the same ffmpeg also writes the served ``wm_`` copy
-    of the captioned file, so mark_delivery finds it made.
+    of the captioned file, so mark_delivery finds it made. With CLEAN_LAZY=1
+    only that copy is encoded and the returned clean file is kept as a recipe
+    (clean_twin.py) until an upgrade or an edit asks for it.
     """
     if os.environ.get("AUTO_CAPTIONS", "1").strip() == "0":
         return None
@@ -1320,11 +1779,14 @@ def auto_caption_clip(clip_path, transcript, clip_start, clip_end, split_ranges=
     try:
         import subtitles as _subs
         import user_defaults
-        style = _subs.AUTO_CAPTION_STYLE
-        # The user's saved default (STYLE-001) replaces the built-in look. It is
-        # recorded on the clip, so later edits keep THIS style even if the
-        # default changes afterwards.
-        custom = user_defaults.caption_style()
+        # ``style``: a CAPTION_PRESETS entry to burn instead of the default
+        # look (pro mode's captions); what it does not name stays the default.
+        override = style
+        style = {**_subs.AUTO_CAPTION_STYLE, **(override or {})}
+        # Without an explicit style, the user's saved default (STYLE-001)
+        # replaces the built-in look. It is recorded on the clip, so later
+        # edits keep THIS style even if the default changes afterwards.
+        custom = None if override else user_defaults.caption_style()
         output_dir = os.path.dirname(clip_path)
         stem = os.path.basename(clip_path)
         generation_id = int(time.time())
@@ -1368,7 +1830,8 @@ def auto_caption_clip(clip_path, transcript, clip_start, clip_end, split_ranges=
                 clip['caption_style'] = dict(custom)
             burn = _subs.filter_kwargs(custom)
             if plan_only:
-                return _subs.subtitles_filter(ass_path, **burn, video_size=frame), generation_id
+                return (_subs.subtitles_filter(ass_path, **burn, video_size=frame),
+                        generation_id, ass_path)
         elif not _subs.generate_ass(
                 transcript, clip_start, clip_end, ass_path,
                 split_ranges=split_ranges,
@@ -1378,6 +1841,7 @@ def auto_caption_clip(clip_path, transcript, clip_start, clip_end, split_ranges=
                 border_color=style["border_color"], border_width=style["border_width"],
                 highlight_color=style["highlight_color"], effect=style["effect"],
                 base_opacity=style["base_opacity"], uppercase=style["uppercase"],
+                shadow=style.get("shadow", 0), reveal=style.get("reveal", False),
                 video_size=frame):
             print("   ℹ️ No words in range — clip ships without captions.")
             return None
@@ -1391,14 +1855,15 @@ def auto_caption_clip(clip_path, transcript, clip_start, clip_end, split_ranges=
                 ass_path, alignment=style["alignment"], fontsize=style["font_size"],
                 font_name=style["font_name"], font_color=style["font_color"],
                 border_color=style["border_color"], border_width=style["border_width"])
-            return vf, generation_id
+            return vf, generation_id, ass_path
         marked = None
         if mark and os.path.exists(watermark_logo_path()):
             import watermarked
             marked = (watermark_logo_path(), watermark_filter,
                       os.path.join(output_dir, watermarked.marked_name(out_path)))
         try:
-            _subs.burn_subtitles(clip_path, ass_path, out_path, **burn, mark=marked)
+            _subs.burn_subtitles(clip_path, ass_path, out_path, **burn, mark=marked,
+                                 clean=not (marked and clean_twin.lazy()))
         except Exception:
             if marked and os.path.exists(marked[2]):
                 os.remove(marked[2])  # never serve a half-written wm_ copy
@@ -1424,7 +1889,7 @@ def auto_hook_clip(clip_path, clip, captions=None, mark=False):
     hook problem must never cost the user the clip itself (same fail-open
     contract as auto_caption_clip).
 
-    ``captions`` = (vf, generation_id) from auto_caption_clip(plan_only=True):
+    ``captions`` = (vf, generation_id, ass) from auto_caption_clip(plan_only=True):
     the captioned ``subtitled_<id>_hooked_...`` file is written by the same
     ffmpeg, from the same decode, and its path lands in hook_config under
     "_captioned" (popped by the caller). If that combined pass fails, the hook
@@ -1470,7 +1935,7 @@ def auto_hook_clip(clip_path, clip, captions=None, mark=False):
                 config["y"] = result["y"]
 
         if captions:
-            vf, generation_id = captions
+            vf, generation_id, ass_path = captions
             captioned = os.path.join(
                 output_dir, f"subtitled_{generation_id}_{os.path.basename(out_path)}")
             marked = None
@@ -1480,8 +1945,8 @@ def auto_hook_clip(clip_path, clip, captions=None, mark=False):
                           os.path.join(output_dir, watermarked.marked_name(captioned)))
             try:
                 note(add_hook_to_video(clip_path, text, out_path, duration=seconds,
-                                       style=style, also=(vf, captioned), mark=marked,
-                                       **place))
+                                       style=style, also=(vf, captioned, ass_path), mark=marked,
+                                       clean=not (marked and clean_twin.lazy()), **place))
                 print(f"   🪝 Hook + 💬 captions burned in one pass ({style}, {seconds:g}s): {text}")
                 return out_path, {**config, "_captioned": captioned}
             except Exception as e:
@@ -1506,6 +1971,50 @@ def auto_hook_clip(clip_path, clip, captions=None, mark=False):
         print(f"   ⚠️ Auto-hook failed ({type(e).__name__}: {e}) — "
               f"delivering the clip without it.")
         return None
+
+
+def pro_clip(clip_path, clip, transcript):
+    """Pro mode for a freshly framed clip (pro_mode.py, PRO_MODE).
+
+    Always records whether the clip is the kind pro mode fits
+    (``clip['pro_suggested']``, a keyframe face check: the dashboard offers
+    the switch on those). With PRO_MODE=auto it also renders it, and returns
+    (pro clean path, clip-relative transcript, 0.0, duration) for the hook and
+    the captions to go on that file instead; None otherwise. A busy host or a
+    failed render ships the clip as it is: pro mode must never cost a clip."""
+    import pro_mode
+    if pro_mode.mode() == "off":
+        return None
+    clip['pro_suggested'] = pro_mode.suggested(clip_path, clip.get('layout_ranges'))
+    if pro_mode.mode() != "auto" or not clip['pro_suggested']:
+        return None
+    try:
+        wait = float(os.environ.get("PRO_JOB_WAIT_SECONDS", "120"))
+    except ValueError:
+        wait = 120.0
+    import subtitles as _subs
+    hook_seconds = 0.0
+    if os.environ.get("AUTO_HOOK") == "1" and (clip.get('viral_hook_text') or '').strip():
+        try:
+            hook_seconds = float(os.environ.get("AUTO_HOOK_SECONDS", "5"))
+        except ValueError:
+            hook_seconds = 5.0
+    try:
+        out_name, updates = pro_mode.convert(
+            clip_path, os.path.basename(clip_path), clip, transcript, wait=wait,
+            api_key=os.getenv("GEMINI_API_KEY"), hook_seconds=hook_seconds,
+            caption_style=_subs.CAPTION_PRESETS["cine"])
+    except Exception as e:
+        print(f"   ℹ️ Pro mode skipped ({type(e).__name__}: {e}) — clip ships as it is.")
+        return None
+    clip.update(updates)
+    import recut
+    segments = updates['recipe']['segments']
+    print(f"   ✨ Pro mode: {len(segments)} stretch(es), "
+          f"{recut.total_duration(segments):.1f}s")
+    return (os.path.join(os.path.dirname(clip_path), out_name),
+            recut.virtual_transcript(transcript, segments),
+            0.0, recut.total_duration(segments))
 
 
 def trim_subtitle_band(input_video, band):
@@ -1771,7 +2280,7 @@ def process_video_to_vertical(input_video, final_output_video, aspect_ratio=ASPE
     # Raw BGR frames stream down a pipe into ffmpeg, which encodes the silent
     # video track; the audio is muxed back in afterwards.
     encoder = subprocess.Popen(
-        ['ffmpeg', '-y',
+        ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'error', '-nostats',
          '-f', 'rawvideo', '-pix_fmt', 'bgr24',
          '-video_size', f'{OUTPUT_WIDTH}x{OUTPUT_HEIGHT}',
          '-framerate', str(fps), '-i', 'pipe:0',
@@ -1796,81 +2305,90 @@ def process_video_to_vertical(input_video, final_output_video, aspect_ratio=ASPE
     stage_seconds = {'detect': 0.0, 'write': 0.0}
     loop_started = time.time()
 
-    with tqdm(total=frame_total, desc="   Processing", file=sys.stdout) as pbar:
-        while reader.isOpened():
-            ret, frame = reader.read()
-            if not ret:
-                break
+    try:
+        with tqdm(total=frame_total, desc="   Processing", file=sys.stdout) as pbar:
+            while reader.isOpened():
+                ret, frame = reader.read()
+                if not ret:
+                    break
 
-            # Update Scene Index
-            if current_scene_index < len(scene_boundaries):
-                start_f, end_f = scene_boundaries[current_scene_index]
-                if frame_number >= end_f and current_scene_index < len(scene_boundaries) - 1:
-                    current_scene_index += 1
+                # Update Scene Index
+                if current_scene_index < len(scene_boundaries):
+                    start_f, end_f = scene_boundaries[current_scene_index]
+                    if frame_number >= end_f and current_scene_index < len(scene_boundaries) - 1:
+                        current_scene_index += 1
             
-            # Determine Strategy for current frame based on scene
-            current_strategy = scene_strategies[current_scene_index] if current_scene_index < len(scene_strategies) else 'TRACK'
+                # Determine Strategy for current frame based on scene
+                current_strategy = scene_strategies[current_scene_index] if current_scene_index < len(scene_strategies) else 'TRACK'
             
-            # Apply Strategy
-            if current_strategy == 'GENERAL':
-                # "Plano General" -> Blur Background + Fit Width
-                output_frame = create_general_frame(frame, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+                # Apply Strategy
+                if current_strategy == 'GENERAL':
+                    # "Plano General" -> Blur Background + Fit Width
+                    output_frame = create_general_frame(frame, OUTPUT_WIDTH, OUTPUT_HEIGHT)
                 
-                # Reset cameraman/tracker so they don't drift while inactive
-                cameraman.current_center_x = original_width / 2
-                cameraman.target_center_x = original_width / 2
+                    # Reset cameraman/tracker so they don't drift while inactive
+                    cameraman.current_center_x = original_width / 2
+                    cameraman.target_center_x = original_width / 2
                 
-            else:
-                # "Single Speaker" -> Track & Crop
-
-                # Detect every Nth frame for performance (cameraman smooths in
-                # between); the much heavier YOLO fallback gets its own stride.
-                # Snap camera on scene change to avoid panning from previous scene position
-                is_scene_start = (frame_number == scene_boundaries[current_scene_index][0])
-                if is_scene_start and SCENE_CUT_RESET:
-                    speaker_tracker.reset()
-                    cameraman.begin_scene()
-
-                # Always detect on a cut, whatever the stride: the new shot's
-                # subject has to be found before the first frame is framed.
-                if frame_number % DETECT_STRIDE == 0 or (is_scene_start and SCENE_CUT_RESET):
-                    t_det = time.time()
-                    candidates = detect_face_candidates(frame)
-                    target_box = speaker_tracker.get_target(candidates, frame_number, original_width)
-                    if target_box:
-                        cameraman.update_target(target_box)
-                    elif frame_number % YOLO_FALLBACK_STRIDE == 0 or (is_scene_start and SCENE_CUT_RESET):
-                        person_box = detect_person_yolo(frame)
-                        if person_box:
-                            cameraman.update_target(person_box)
-                    stage_seconds['detect'] += time.time() - t_det
-
-                x1, y1, x2, y2 = cameraman.get_crop_box(force_snap=is_scene_start)
-
-                # Crop
-                if y2 > y1 and x2 > x1:
-                    cropped = frame[y1:y2, x1:x2]
-                    output_frame = cv2.resize(cropped, (OUTPUT_WIDTH, OUTPUT_HEIGHT), interpolation=cv2.INTER_LINEAR)
                 else:
-                    output_frame = cv2.resize(frame, (OUTPUT_WIDTH, OUTPUT_HEIGHT), interpolation=cv2.INTER_LINEAR)
+                    # "Single Speaker" -> Track & Crop
 
-            t_wr = time.time()
-            encoder.stdin.write(output_frame.tobytes())
-            stage_seconds['write'] += time.time() - t_wr
-            frame_number += 1
-            pbar.update(1)
+                    # Detect every Nth frame for performance (cameraman smooths in
+                    # between); the much heavier YOLO fallback gets its own stride.
+                    # Snap camera on scene change to avoid panning from previous scene position
+                    is_scene_start = (frame_number == scene_boundaries[current_scene_index][0])
+                    if is_scene_start and SCENE_CUT_RESET:
+                        speaker_tracker.reset()
+                        cameraman.begin_scene()
+
+                    # Always detect on a cut, whatever the stride: the new shot's
+                    # subject has to be found before the first frame is framed.
+                    if frame_number % DETECT_STRIDE == 0 or (is_scene_start and SCENE_CUT_RESET):
+                        t_det = time.time()
+                        candidates = detect_face_candidates(frame)
+                        target_box = speaker_tracker.get_target(candidates, frame_number, original_width)
+                        if target_box:
+                            cameraman.update_target(target_box)
+                        elif frame_number % YOLO_FALLBACK_STRIDE == 0 or (is_scene_start and SCENE_CUT_RESET):
+                            person_box = detect_person_yolo(frame)
+                            if person_box:
+                                cameraman.update_target(person_box)
+                        stage_seconds['detect'] += time.time() - t_det
+
+                    x1, y1, x2, y2 = cameraman.get_crop_box(force_snap=is_scene_start)
+
+                    # Crop
+                    if y2 > y1 and x2 > x1:
+                        cropped = frame[y1:y2, x1:x2]
+                        output_frame = cv2.resize(cropped, (OUTPUT_WIDTH, OUTPUT_HEIGHT), interpolation=cv2.INTER_LINEAR)
+                    else:
+                        output_frame = cv2.resize(frame, (OUTPUT_WIDTH, OUTPUT_HEIGHT), interpolation=cv2.INTER_LINEAR)
+
+                t_wr = time.time()
+                encoder.stdin.write(output_frame.tobytes())
+                stage_seconds['write'] += time.time() - t_wr
+                frame_number += 1
+                pbar.update(1)
     
-    loop_total = time.time() - loop_started
-    other = loop_total - stage_seconds['detect'] - stage_seconds['write']
-    print(f"\n   ⏱️ Frame loop: {loop_total:.1f}s total — "
-          f"detect {stage_seconds['detect']:.1f}s, "
-          f"encode-wait {stage_seconds['write']:.1f}s, "
-          f"decode+render {other:.1f}s ({frame_number} frames)")
+        loop_total = time.time() - loop_started
+        other = loop_total - stage_seconds['detect'] - stage_seconds['write']
+        print(f"\n   ⏱️ Frame loop: {loop_total:.1f}s total — "
+              f"detect {stage_seconds['detect']:.1f}s, "
+              f"encode-wait {stage_seconds['write']:.1f}s, "
+              f"decode+render {other:.1f}s ({frame_number} frames)")
 
-    encoder.stdin.close()
-    encode_log = encoder.stderr.read().decode()
-    encoder.wait()
-    reader.release()
+        encoder.stdin.close()
+        encode_log = encoder.stderr.read().decode()
+        encoder.wait()
+    finally:
+        if encoder.poll() is None:
+            # The loop raised before the clean shutdown above: the encoder
+            # is still blocked on a pipe that will never close now. Kill it
+            # rather than leak a process, and always hand the decoder back.
+            encoder.kill()
+            with contextlib.suppress(Exception):
+                encoder.wait(timeout=10)
+        reader.release()
 
     if encoder.returncode != 0:
         print("\n   ❌ FFmpeg frame processing failed.")
@@ -1960,6 +2478,123 @@ def load_transcript_checkpoint(output_dir, input_video, duration):
         return None
 
 
+def prepare_transcript(input_video, output_dir, url, mode):
+    """``--prepare-only``: leave this source's transcript as the job's
+    checkpoint, so the run that renders it (a remote worker with no GPU, or
+    the retry on this host) reuses it instead of transcribing.
+
+    ``mode`` "cache": only what the download cache already holds for this very
+    source. "1": otherwise transcribe here, on this host's card, inside the
+    same host-wide slot as any job, and only if one frees up within
+    ``PREPARE_TRANSCRIPT_WAIT`` seconds (45): this host's own jobs need those
+    slots too, so when they are busy the renderer transcribes for itself.
+    Best effort: without a checkpoint the renderer transcribes as it always
+    did."""
+    try:
+        cap = cv2.VideoCapture(input_video)
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        cap.release()
+        duration = frame_count / fps
+        if load_transcript_checkpoint(output_dir, input_video, duration) is not None:
+            return True
+        transcript, from_cache = None, False
+        if url:
+            import source_cache
+            transcript = source_cache.fetch_transcript(url, duration)
+            from_cache = transcript is not None
+        if transcript is None and mode == "1":
+            from transcribe_backends import NoAudioError, GpuUnavailable, require_gpu
+            # Here only on the card: on the CPU the renderer does it better.
+            require_gpu()
+            try:
+                wait = float(os.environ.get("PREPARE_TRANSCRIPT_WAIT", "") or 45)
+            except ValueError:
+                wait = 45.0
+            try:
+                transcript = transcribe_video(input_video, slot_timeout=max(0.0, wait))
+            except NoAudioError:
+                return False
+            except TimeoutError:
+                print("⏭️ No free transcription slot here: the renderer transcribes.")
+                return False
+            except GpuUnavailable as e:
+                print(f"⏭️ Not transcribing here off the GPU ({e}): the renderer transcribes.")
+                return False
+        if transcript is None or not transcript.get("segments"):
+            return False
+        save_transcript_checkpoint(output_dir, transcript, input_video, duration)
+        if url and not from_cache:
+            import source_cache
+            source_cache.store_transcript(url, duration, transcript, input_video)
+        return True
+    except Exception as e:
+        print(f"⚠️ Transcript not prepared ({type(e).__name__}: {e}).")
+        return False
+
+
+def prepare_scenes(input_video, output_dir):
+    """``--prepare-only``: TransNetV2 over the whole source, on this host's
+    card only and inside one of ``SCENE_HOST_SLOTS`` (2) host slots of its own
+    (``PREPARE_SCENES_WAIT`` seconds at most, 30), its per-frame probabilities left in the job directory for the
+    worker that renders the clips (scene_detection.use_prepared). Off the card,
+    without a slot or past ``PREPARE_SCENES_MAX_MINUTES`` (45) it does
+    nothing: the worker runs the network on each clip as it always did. Best
+    effort."""
+    try:
+        import torch
+        import scene_detection
+        if not torch.cuda.is_available():
+            return False
+        if os.environ.get("SCENE_ENGINE", "transnetv2").strip().lower() == "pyscenedetect":
+            return False
+        cap = cv2.VideoCapture(input_video)
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        cap.release()
+        duration = frame_count / fps if fps else 0
+        try:
+            max_minutes = float(os.environ.get("PREPARE_SCENES_MAX_MINUTES", "") or 45)
+        except ValueError:
+            max_minutes = 45.0
+        if not duration or duration > max_minutes * 60:
+            return False
+        try:
+            wait = float(os.environ.get("PREPARE_SCENES_WAIT", "") or 30)
+        except ValueError:
+            wait = 30.0
+        from transcribe_backends import host_asr_slot, ASR_LOCK_DIR
+        try:
+            slots = int(os.environ.get("SCENE_HOST_SLOTS", "") or 2)
+        except ValueError:
+            slots = 2
+        t0 = time.time()
+        # Inside one of the host's scene slots, a pool of its own: twenty
+        # prepares each opening a CUDA context at once is what filled the card
+        # on 18-nov-2026, and sharing the transcription slots made the
+        # transcripts wait behind the scenes (19-nov-2026).
+        try:
+            with host_asr_slot(slots=max(1, slots), timeout=max(0.0, wait),
+                               lock_dir=os.path.join(ASR_LOCK_DIR, ".scene-gpu")):
+                probs, src_fps = scene_detection.source_probabilities(input_video)
+        except TimeoutError:
+            print("⏭️ No free GPU slot here: the worker detects the scenes itself.")
+            return False
+        if not len(probs) or len(probs) > scene_detection.MAX_PREPARED_FRAMES:
+            return False
+        payload = scene_detection.scenes_payload(input_video, duration, probs, src_fps)
+        tmp = os.path.join(output_dir, scene_detection.SCENES_CHECKPOINT + ".tmp")
+        with open(tmp, "w") as f:
+            json.dump(payload, f)
+        os.replace(tmp, os.path.join(output_dir, scene_detection.SCENES_CHECKPOINT))
+        print(f"🎬 Scene probabilities prepared ({len(probs)} frames, "
+              f"{time.time() - t0:.1f}s).")
+        return True
+    except Exception as e:
+        print(f"⚠️ Scenes not prepared ({type(e).__name__}: {e}).")
+        return False
+
+
 def clear_transcript_checkpoint(output_dir):
     try:
         os.remove(os.path.join(output_dir, TRANSCRIPT_CHECKPOINT))
@@ -1992,9 +2627,12 @@ def _free_gpu_cache():
         pass
 
 
-def transcribe_video(video_path):
+def transcribe_video(video_path, slot_timeout=None):
+    """``slot_timeout``: seconds to wait for a host transcription slot before
+    giving up with TimeoutError (None waits for as long as it takes)."""
     print("🎙️  Transcribing video...")
-    from transcribe_backends import transcribe_media, release_models, host_asr_slot
+    from transcribe_backends import (transcribe_media, release_models, host_asr_slot,
+                                     media_seconds)
 
     # At most ASR_HOST_SLOTS jobs transcribe on the GPU at once, host-wide.
     # Inside the slot, the model's VRAM is handed back before the long render
@@ -2003,7 +2641,10 @@ def transcribe_video(video_path):
     # clips into its render still held 5.9 GB of the 20 GB card; eight such
     # jobs filled it and NVENC / TransNetV2 failed with CUDA OOM (30-60% of
     # jobs failing per hour at peak). Nothing after this point transcribes.
-    with host_asr_slot():
+    # A long source never takes the last slot (ASR_LONG_SECONDS). Whisper
+    # keeps the slot even if it falls to the CPU: its CUDA context stays on
+    # the card until the process exits.
+    with host_asr_slot(timeout=slot_timeout, media_seconds=media_seconds(video_path)):
         try:
             transcript = transcribe_media(video_path)
         finally:
@@ -2218,7 +2859,14 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
         print(f"   Shortlisted {len(shortlist)} window(s) for detail.")
 
         # --- Pass 2: detailed clip extraction on the shortlist ---
-        min_clips, max_clips = clip_count_targets(len(shortlist))
+        # One call for a shortlist one call can read, as always. A long
+        # source's longer shortlist goes in groups, each a stretch of the
+        # video asked for its own share: the count follows the length
+        # (clip_selection.detail_plan).
+        groups, bands, min_clips, max_clips = detail_plan(shortlist)
+        if len(groups) > 1:
+            print(f"   A long source: {len(groups)} detail calls, "
+                  f"{min_clips}-{max_clips} clips in all.")
 
         def _detail_prompt_for(lo, hi):
             # A split batch keeps the full clip-count band: a short list can
@@ -2231,9 +2879,13 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
                     windows_json=json.dumps(_payload(ws), ensure_ascii=False))
             return build
 
-        shorts = _run_stage_split(client, model_name, shortlist,
-                                  _detail_prompt_for(min_clips, max_clips),
-                                  gemini_worker.DetailResponse, "shorts", costs, "detail")
+        shorts = []
+        for group, (lo, hi) in zip(groups, bands):
+            shorts.extend(_run_stage_split(client, model_name, group,
+                                           _detail_prompt_for(lo, hi),
+                                           gemini_worker.DetailResponse, "shorts", costs, "detail"))
+        if len(groups) > 1:
+            shorts.sort(key=lambda s: float(s.get("start") or 0))
 
         # The floor lived only in the prompt, and a prompt is not a contract:
         # the model regularly returned half of it and the job shipped that.
@@ -2344,14 +2996,23 @@ def _vision_proxy(video_path, start, end, out_path):
     so the proxy costs the model nothing in detail and keeps the upload far
     under the Files API size limit; the mono audio stays because a silent
     gameplay capture still has its explosions and music.
+
+    A source whose audio cannot be decoded (a broken HLS capture: the same
+    file the ASR could not read, which is why it came here) is retried
+    without audio rather than failing the job.
     """
-    cmd = ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", video_path,
-           "-vf", "scale=-2:360,fps=1", "-c:v", "libx264", "-preset", "veryfast",
-           "-crf", "30", "-c:a", "aac", "-b:a", "48k", "-ac", "1", out_path]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
-        raise RuntimeError(f"vision proxy {start:.0f}-{end:.0f}s failed: "
-                           f"{(res.stderr or '').strip()[-400:]}")
+    base = ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", video_path,
+            "-vf", "scale=-2:360,fps=1", "-c:v", "libx264", "-preset", "veryfast",
+            "-crf", "30"]
+    res = None
+    for audio in (["-c:a", "aac", "-b:a", "48k", "-ac", "1"], ["-an"]):
+        res = subprocess.run(base + audio + [out_path], capture_output=True, text=True)
+        if res.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+            if audio == ["-an"]:
+                print(f"   ℹ️ Vision proxy {start:.0f}-{end:.0f}s: audio unreadable, sent without it.")
+            return
+    raise RuntimeError(f"vision proxy {start:.0f}-{end:.0f}s failed: "
+                       f"{(res.stderr or '').strip()[-400:]}")
 
 
 def _sum_costs(costs, model_name):
@@ -2436,10 +3097,13 @@ def get_visual_clips(video_path, video_duration, language="en", viewer_clips=Non
     most engaging visual moments (no transcript). Returns the same
     {"shorts", "cost_analysis"} shape as get_viral_clips, or None.
 
-    A source longer than VISION_SEGMENT_SECONDS is watched stretch by
-    stretch (``vision_segments``), each as a 360p/1 fps proxy, and the picks
-    are merged, de-overlapped and cut to the best ``CLIP_TARGET_MAX`` by
-    score: a silent multi-hour console capture used to fail at the model."""
+    Gemini always watches a 360p/1 fps proxy (``_vision_proxy``), never the
+    source file: a broken capture (unreadable audio, MPEG-TS in MP4) made the
+    model answer 400 INVALID_ARGUMENT, and a raw upload runs to hundreds of
+    MB. A source longer than VISION_SEGMENT_SECONDS is watched stretch by
+    stretch (``vision_segments``), and the picks are merged, de-overlapped
+    and cut to the best ``CLIP_TARGET_MAX`` by score: a silent multi-hour
+    console capture used to fail at the model."""
     print("🎥  Silent video — analyzing with Gemini vision (no transcript)...")
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
@@ -2466,53 +3130,55 @@ def get_visual_clips(video_path, video_duration, language="en", viewer_clips=Non
 
     segments = vision_segments(video_duration, VISION_SEGMENT_SECONDS, VISION_MAX_SEGMENTS)
     try:
+        # Seconds the model actually watches: past VISION_MAX_SEGMENTS the
+        # stretches are spread over the whole source with gaps between them,
+        # so the last stretch's end is no longer the footage covered.
+        covered = sum(end - start for start, end in segments)
         if len(segments) == 1:
-            print(f"🎥  Model: {model_name} | uploading {os.path.basename(video_path)}…")
-            clean, cost = _visual_pass(client, model_name, video_path, video_duration,
-                                       language, v_min_clips, v_max_clips,
-                                       v_min_secs, v_max_secs,
-                                       hint=_viewer_hint(viewer_clips, 0.0, float(video_duration)))
-            costs = [cost]
+            print(f"🎥  Model: {model_name} | watching a 360p/1 fps proxy of "
+                  f"{os.path.basename(video_path)}")
         else:
-            covered = segments[-1][1]
             print(f"🎥  Model: {model_name} | {len(segments)} stretches of "
                   f"~{(segments[0][1] - segments[0][0]) / 60:.0f} min"
-                  + (f" (only the first {covered / 60:.0f} of "
-                     f"{video_duration / 60:.0f} min; VISION_MAX_SEGMENTS)"
+                  + (f" ({covered / 60:.0f} of {video_duration / 60:.0f} min, "
+                     f"spread across the source; VISION_MAX_SEGMENTS)"
                      if covered < float(video_duration) - 1 else ""))
-            per_min = max(1, math.ceil(v_min_clips / len(segments)))
-            clean, costs = [], []
-            tmp_dir = os.path.join(os.path.dirname(os.path.abspath(video_path)),
-                                   f".vision_{uuid.uuid4().hex[:8]}")
-            os.makedirs(tmp_dir, exist_ok=True)
-            try:
-                for i, (s0, s1) in enumerate(segments):
-                    proxy = os.path.join(tmp_dir, f"part{i}.mp4")
-                    try:
-                        _vision_proxy(video_path, s0, s1, proxy)
-                        shorts, cost = _visual_pass(
-                            client, model_name, proxy, round(s1 - s0, 3), language,
-                            per_min, v_max_clips, v_min_secs, v_max_secs,
-                            hint=_viewer_hint(viewer_clips, s0, s1 - s0))
-                    except gemini_worker.GeminiBlockedError:
-                        raise
-                    except Exception as e:
-                        # One bad stretch must not sink the other hours.
-                        print(f"⚠️ Vision stretch {i + 1}/{len(segments)} failed: {e}")
-                        continue
-                    finally:
-                        if os.path.exists(proxy):
-                            os.remove(proxy)
-                    costs.append(cost)
-                    for sh in shorts or []:
-                        sh["start"] = round(sh["start"] + s0, 3)
-                        sh["end"] = round(min(float(video_duration), sh["end"] + s0), 3)
-                        clean.append(sh)
-                    print(f"   stretch {i + 1}/{len(segments)}: {len(shorts or [])} pick(s)")
-            finally:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-            clean.sort(key=lambda c: c["start"])
-            clean = trim_to_best(dedupe_overlapping(clean), v_max_clips)
+        # A long silent source gives clips in proportion to its length too
+        # (clip_selection.vision_targets); a short one keeps the classic band.
+        per_min, per_max, v_min_clips, v_max_clips = vision_targets(
+            covered, len(segments), v_min_clips, v_max_clips)
+        clean, costs = [], []
+        tmp_dir = os.path.join(os.path.dirname(os.path.abspath(video_path)),
+                               f".vision_{uuid.uuid4().hex[:8]}")
+        os.makedirs(tmp_dir, exist_ok=True)
+        try:
+            for i, (s0, s1) in enumerate(segments):
+                proxy = os.path.join(tmp_dir, f"part{i}.mp4")
+                try:
+                    _vision_proxy(video_path, s0, s1, proxy)
+                    shorts, cost = _visual_pass(
+                        client, model_name, proxy, round(s1 - s0, 3), language,
+                        per_min, per_max, v_min_secs, v_max_secs,
+                        hint=_viewer_hint(viewer_clips, s0, s1 - s0))
+                except gemini_worker.GeminiBlockedError:
+                    raise
+                except Exception as e:
+                    # One bad stretch must not sink the other hours.
+                    print(f"⚠️ Vision stretch {i + 1}/{len(segments)} failed: {e}")
+                    continue
+                finally:
+                    if os.path.exists(proxy):
+                        os.remove(proxy)
+                costs.append(cost)
+                for sh in shorts or []:
+                    sh["start"] = round(sh["start"] + s0, 3)
+                    sh["end"] = round(min(float(video_duration), sh["end"] + s0), 3)
+                    clean.append(sh)
+                print(f"   stretch {i + 1}/{len(segments)}: {len(shorts or [])} pick(s)")
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        clean.sort(key=lambda c: c["start"])
+        clean = trim_to_best(dedupe_overlapping(clean), v_max_clips)
 
         if not clean:
             print("⚠️ Vision pass returned no usable clips.")
@@ -2545,11 +3211,42 @@ if __name__ == '__main__':
                         help="Output aspect: vertical/auto (9:16), horizontal (keep 16:9), square (1:1).")
     parser.add_argument('--transcript', type=str,
                         help="Path to a precomputed transcript JSON (transcribe_media shape); skips transcription.")
+    parser.add_argument('--prepare-only', action='store_true',
+                        help="Fetch the source (download, cut to the paid minutes), print "
+                             "SOURCE_READY <path> and exit: a remote worker renders it.")
 
     args = parser.parse_args()
     output_format = args.format
 
     script_start_time = time.time()
+
+    # Every encode of this job (bin/ffmpeg, gpu_render) that waits for an
+    # NVENC slot appends its seconds here; JOB_CPU reports the sum.
+    try:
+        import tempfile
+        _fd, _nvenc_wait_log = tempfile.mkstemp(prefix="nvenc-wait-")
+        os.close(_fd)
+        os.environ["NVENC_WAIT_LOG"] = _nvenc_wait_log
+    except OSError:
+        _nvenc_wait_log = None
+
+    def _nvenc_waits():
+        """(seconds waited in total, encodes that waited) from the wait log."""
+        if not _nvenc_wait_log:
+            return 0, 0
+        total = n = 0
+        try:
+            with open(_nvenc_wait_log) as f:
+                for line in f:
+                    try:
+                        total += int(line.strip())
+                        n += 1
+                    except ValueError:
+                        pass
+            os.remove(_nvenc_wait_log)
+        except OSError:
+            pass
+        return total, n
 
     def _report_job_cpu():
         """CPU time of the whole job (this process + every ffmpeg it waited
@@ -2559,10 +3256,19 @@ if __name__ == '__main__':
         kids = resource.getrusage(resource.RUSAGE_CHILDREN)
         py_s = own.ru_utime + own.ru_stime
         children_s = kids.ru_utime + kids.ru_stime
+        # Where Parakeet ran (None: this job did not load it). A "cpu" here on
+        # a GPU host means the image shipped onnxruntime without CUDA.
+        asr = sys.modules.get("transcribe_backends")
+        nvenc_wait_s, nvenc_waits = _nvenc_waits()
         print("JOB_CPU " + json.dumps({
             "wall_s": round(time.time() - script_start_time, 1),
             "cpu_s": round(py_s + children_s, 1), "py_s": round(py_s, 1),
             "children_s": round(children_s, 1), "gpu_decode": dict(gpu_decode.STATS),
+            "asr_device": getattr(asr, "PARAKEET_DEVICE", None),
+            # Time spent waiting for the host-wide slots (ASR_HOST_SLOTS,
+            # JOB_NVENC_SLOTS), to size them from data.
+            "asr_wait_s": round(float((getattr(asr, "ASR_WAIT", None) or {}).get("s", 0.0)), 1),
+            "nvenc_wait_s": nvenc_wait_s, "nvenc_waits": nvenc_waits,
         }), flush=True)
 
     import atexit
@@ -2573,12 +3279,18 @@ if __name__ == '__main__':
         if path:
             os.makedirs(path, exist_ok=True)
         return path
+
+    def _is_output_dir(path: str) -> bool:
+        # Missing extensionless paths are directories; existing files (even
+        # without an extension) and explicit filenames keep their meaning.
+        return (os.path.isdir(path) or path.endswith(("/", os.sep))
+                or (not os.path.exists(path) and not os.path.splitext(path)[1]))
     
     # What the stream's viewers clipped (Twitch VODs only; [] otherwise or
     # without TWITCH_CLIENT_ID). A URL call, so it runs before the download and
     # the early pick below gets it too.
     viewer_clips = []
-    if args.url and not args.skip_analysis:
+    if args.url and not args.skip_analysis and not args.prepare_only:
         viewer_clips = twitch_signals.viewer_clips_for_job(args.url, 0)
 
     # 1. Get Input Video
@@ -2589,9 +3301,9 @@ if __name__ == '__main__':
             output_dir = _ensure_dir(args.output)
         else:
             # If output is a directory, use it; if it's a filename, use its directory; else default "."
-            if args.output and os.path.isdir(args.output):
-                output_dir = args.output
-            elif args.output and not os.path.isdir(args.output):
+            if args.output and _is_output_dir(args.output):
+                output_dir = _ensure_dir(args.output)
+            elif args.output:
                 output_dir = os.path.dirname(args.output) or "."
             else:
                 output_dir = "."
@@ -2632,11 +3344,12 @@ if __name__ == '__main__':
                              daemon=True).start()
 
         use_early = (not args.skip_analysis and not args.transcript
+                     and not args.prepare_only
                      and os.environ.get("EARLY_AUDIO", "1").strip() != "0"
                      and not os.environ.get("MAX_SOURCE_MINUTES", "").strip()
                      and not os.path.exists(os.path.join(output_dir, TRANSCRIPT_CHECKPOINT)))
         input_video, video_title = download_youtube_video(
-            args.url, output_dir, on_audio=_on_audio if use_early else None)
+            args.url, output_dir, on_audio=_on_audio if use_early else None, use_cache=True)
     else:
         input_video = args.input
         video_title = os.path.splitext(os.path.basename(input_video))[0]
@@ -2646,9 +3359,9 @@ if __name__ == '__main__':
             output_dir = _ensure_dir(args.output)
         else:
             # If output is a directory, use it; if it's a filename, use its directory; else default to input dir.
-            if args.output and os.path.isdir(args.output):
-                output_dir = args.output
-            elif args.output and not os.path.isdir(args.output):
+            if args.output and _is_output_dir(args.output):
+                output_dir = _ensure_dir(args.output)
+            elif args.output:
                 output_dir = os.path.dirname(args.output) or os.path.dirname(input_video)
             else:
                 output_dir = os.path.dirname(input_video)
@@ -2676,6 +3389,18 @@ if __name__ == '__main__':
         # The cut rewrites the file in place: a new size/mtime means it happened.
         if _stamp(input_video) != _before and globals().get("early") is not None:
             early["invalid"] = True  # its words cover the part that was cut off
+
+    if args.prepare_only:
+        # The source is on disk as every later stage must see it (downloaded,
+        # cut to what was reserved). A remote worker takes it from here
+        # (remote_worker.py); the marker is consumed by app.py.
+        print(f"SOURCE_READY {input_video}", flush=True)
+        _mode = os.environ.get("PREPARE_TRANSCRIPT", "").strip().lower()
+        if _mode in ("1", "cache") and not args.skip_analysis and not args.transcript:
+            prepare_transcript(input_video, output_dir, args.url, _mode)
+        if os.environ.get("PREPARE_SCENES", "").strip() == "1" and not args.skip_analysis:
+            prepare_scenes(input_video, output_dir)
+        sys.exit(0)
 
     # Layout choice is per SOURCE video, not per clip: one upload and one call
     # instead of one per clip, and the answer is a property of the material
@@ -2725,8 +3450,7 @@ if __name__ == '__main__':
         # directory we still need a filename: passing the directory through
         # ends up in os.remove() on it further down and dies with EACCES.
         output_file = args.output
-        if (not output_file or os.path.isdir(output_file)
-                or output_file.endswith(("/", os.sep))):
+        if not output_file or _is_output_dir(output_file):
             output_file = os.path.join(output_dir, f"{video_title}_vertical.mp4")
         render_clip(input_video, output_file, output_format)
     else:
@@ -2736,6 +3460,10 @@ if __name__ == '__main__':
         frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         duration = frame_count / fps
         cap.release()
+        # Scene probabilities the GPU host prepared for this source (a remote
+        # worker's job): the clips map them instead of running TransNetV2.
+        import scene_detection
+        scene_detection.use_prepared(output_dir, input_video, duration)
 
         # 3. Transcribe — unless the video has no audio, in which case fall back
         # to Gemini vision (picks clips from the imagery instead of the speech).
@@ -2772,12 +3500,24 @@ if __name__ == '__main__':
             if transcript is not None:
                 print(f"♻️ Reusing the transcript from the interrupted run "
                       f"({len(transcript['segments'])} segments) — skipping transcription.")
+        # Another job already transcribed this very source (download cache).
+        transcript_from_cache = False
+        if transcript is None and args.url:
+            import source_cache
+            transcript = source_cache.fetch_transcript(args.url, duration)
+            if transcript is not None:
+                transcript_from_cache = True
+                save_transcript_checkpoint(output_dir, transcript, input_video, duration)
         if transcript is None:
             try:
                 transcript = transcribe_video(input_video)
                 save_transcript_checkpoint(output_dir, transcript, input_video, duration)
             except NoAudioError as e:
                 print(f"🔇 {e} — switching to visual analysis.")
+        if transcript is not None and args.url and not transcript_from_cache:
+            # Kept only when this job's source is the cached file, uncut.
+            import source_cache
+            source_cache.store_transcript(args.url, duration, transcript, input_video)
 
         # Music-only or wordless footage transcribes to a handful of words.
         # Clip it by what is on screen instead, like a video with no audio.
@@ -2826,6 +3566,11 @@ if __name__ == '__main__':
             # clip. Renders are mostly ffmpeg subprocesses (parallelize well);
             # detector inference is serialized internally via DETECT_LOCK.
             def _process_one_clip(i, clip):
+                if clip.get('pro_before'):
+                    # A retry of a clip whose first attempt got as far as pro
+                    # mode: start again from the range Gemini picked.
+                    import pro_mode
+                    clip.update(pro_mode.restore(clip))
                 start = clip['start']
                 end = clip['end']
                 print(f"\n🎬 Processing Clip {i+1}: {start}s - {end}s")
@@ -2838,6 +3583,8 @@ if __name__ == '__main__':
                 try:
                     # ffmpeg cut — re-encoding for precision on strict seconds
                     cut_clip(input_video, clip_temp_path, start, end, i + 1)
+                    import scene_detection
+                    scene_detection.register_clip(clip_temp_path, start)
 
                     # Layer order: the canonical reframe stays CLEAN, the hook
                     # is a derived hooked_ file, captions go last on top of
@@ -2862,16 +3609,26 @@ if __name__ == '__main__':
                     if success and hook_grounding.wanted(clip['layout_ranges'], end - start):
                         hook_grounding.reground(clip_final_path, clip, transcript, start, end)
                     captioned = None
+                    # Pro mode replaces the file the hook and the captions go
+                    # on, and the timeline they are laid on (its cuts); the
+                    # canonical reframe stays, it is the clip's normal mode.
+                    base_path, words, w_start, w_end = clip_final_path, transcript, start, end
+                    pro = pro_clip(clip_final_path, clip, transcript) if success else None
+                    cap_style = None
+                    if pro:
+                        deliver_path = base_path = pro[0]
+                        words, w_start, w_end = pro[1:]
+                        cap_style = clip.get('caption_style')
                     split_ranges = _layouts.split_ranges(clip['layout_ranges'])
                     if success and os.environ.get("AUTO_HOOK") == "1":
                         # Captions ride the hook's ffmpeg (one decode, two
                         # outputs) when both are on; see auto_hook_clip.
                         plan = None
                         if (clip.get('viral_hook_text') or '').strip():
-                            plan = auto_caption_clip(clip_final_path, transcript, start, end,
+                            plan = auto_caption_clip(base_path, words, w_start, w_end,
                                                      split_ranges=split_ranges, plan_only=True,
-                                                     clip=clip)
-                        hooked = auto_hook_clip(clip_final_path, clip, captions=plan,
+                                                     clip=clip, style=cap_style)
+                        hooked = auto_hook_clip(base_path, clip, captions=plan,
                                                 mark=os.environ.get("WATERMARK") == "1")
                         if hooked:
                             deliver_path, clip['auto_hook'] = hooked
@@ -2879,9 +3636,10 @@ if __name__ == '__main__':
                     if success:
                         if not captioned:
                             captioned = auto_caption_clip(
-                                deliver_path, transcript, start, end,
+                                deliver_path, words, w_start, w_end,
                                 split_ranges=split_ranges,
-                                mark=os.environ.get("WATERMARK") == "1", clip=clip)
+                                mark=os.environ.get("WATERMARK") == "1",
+                                clip=clip, style=cap_style)
                         served = captioned or deliver_path
                         if os.environ.get("WATERMARK") == "1":
                             served = mark_delivery(served)
@@ -2943,7 +3701,7 @@ if __name__ == '__main__':
             # Persist per-clip render results added by the workers (auto_hook)
             # so the editor can see what is already burned into each clip.
             if any('auto_hook' in c or 'hook_grounding' in c or 'caption_style' in c
-                   for c in shorts):
+                   or 'pro_suggested' in c for c in shorts):
                 # Atomic: the dashboard is already reading this file for the
                 # clips announced above (CLIP_READY).
                 write_json_atomic(metadata_file, clips_data, indent=2)

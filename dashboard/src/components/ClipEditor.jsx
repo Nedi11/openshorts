@@ -571,7 +571,7 @@ export default function ClipEditor({ jobId, clipIndex, clipTitle, onClose, onRer
             clipAcc += segLen;
         }
         return spans;
-    }, [segments, renderedSegments, playbackSegments, framing, renderedFraming, censorMode, censorWords, renderedCensor]);
+    }, [segments, playbackSegments, framing, renderedFraming]);
 
     const missingSeconds = useMemo(() => coverage.reduce(
         (acc, sp) => (sp.rendered === null ? acc + (sp.end - sp.start) : acc), 0), [coverage]);

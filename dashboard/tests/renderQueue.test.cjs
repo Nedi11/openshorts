@@ -45,7 +45,7 @@ before(async () => {
     outfile: cardfile, bundle: true, platform: 'node', format: 'cjs', external: ['react', 'react-dom'],
     plugins: [{ name: 'card-test-adapters', setup(builder) {
       builder.onLoad({ filter: /\/lib\/api\.js$/ }, () => ({ contents:
-        'export const apiFetch = (...args) => globalThis.queueTestFetch(...args);' }));
+        'export const apiFetch = (...args) => globalThis.queueTestFetch(...args); export class QuotaError extends Error {} export const openQuotaWall = () => false;' }));
       builder.onLoad({ filter: /\/lib\/analytics\.js$/ }, () => ({ contents: 'export const track = () => {};' }));
       builder.onLoad({ filter: /\/lib\/renderInBrowser\.js$/ }, () => ({ contents:
         'export const renderInBrowser = params => globalThis.queueTestRender(params);' }));
