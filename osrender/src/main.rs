@@ -2,6 +2,7 @@
 //! frames off the GPU.
 //!
 //!     osrender <input.mp4> <plan.json> <output.mp4>
+//!     osrender burn <spec.json>        (hook + captions + mark, see burn.rs)
 //!
 //! NVDEC decodes into CUDA frames, the kernels in `kernels.cu` compose each
 //! output frame from the plan's layers (crop + scale, optionally blurred) and
@@ -86,6 +87,55 @@ struct Cuda {
     htod: unsafe extern "C" fn(CuPtr, *const c_void, usize) -> CuRes,
     memset2d: unsafe extern "C" fn(CuPtr, usize, u8, usize, usize) -> CuRes,
     ctx_push: unsafe extern "C" fn(*mut c_void) -> CuRes,
+    memcpy2d: unsafe extern "C" fn(*const Memcpy2D, *mut c_void) -> CuRes,
+    sync: unsafe extern "C" fn() -> CuRes,
+    free: unsafe extern "C" fn(CuPtr) -> CuRes,
+}
+
+/// `CUDA_MEMCPY2D` (cuda.h).
+#[repr(C)]
+struct Memcpy2D {
+    src_x: usize,
+    src_y: usize,
+    src_type: c_uint,
+    src_host: *const c_void,
+    src_device: CuPtr,
+    src_array: *mut c_void,
+    src_pitch: usize,
+    dst_x: usize,
+    dst_y: usize,
+    dst_type: c_uint,
+    dst_host: *mut c_void,
+    dst_device: CuPtr,
+    dst_array: *mut c_void,
+    dst_pitch: usize,
+    width: usize,
+    height: usize,
+}
+
+const CU_MEMORYTYPE_HOST: c_uint = 1;
+const CU_MEMORYTYPE_DEVICE: c_uint = 2;
+
+impl Memcpy2D {
+    fn blank() -> Memcpy2D {
+        Memcpy2D { src_x: 0, src_y: 0, src_type: 0, src_host: null(), src_device: 0, src_array: null_mut(),
+                   src_pitch: 0, dst_x: 0, dst_y: 0, dst_type: 0, dst_host: null_mut(), dst_device: 0,
+                   dst_array: null_mut(), dst_pitch: 0, width: 0, height: 0 }
+    }
+
+    /// Device to device, `width` bytes by `height` rows.
+    fn device(src: CuPtr, sp: usize, dst: CuPtr, dp: usize, width: usize, height: usize) -> Memcpy2D {
+        Memcpy2D { src_type: CU_MEMORYTYPE_DEVICE, src_device: src, src_pitch: sp,
+                   dst_type: CU_MEMORYTYPE_DEVICE, dst_device: dst, dst_pitch: dp,
+                   width, height, ..Memcpy2D::blank() }
+    }
+
+    /// Device to host.
+    fn to_host(src: CuPtr, sp: usize, dst: *mut u8, dp: usize, width: usize, height: usize) -> Memcpy2D {
+        Memcpy2D { src_type: CU_MEMORYTYPE_DEVICE, src_device: src, src_pitch: sp,
+                   dst_type: CU_MEMORYTYPE_HOST, dst_host: dst as *mut c_void, dst_pitch: dp,
+                   width, height, ..Memcpy2D::blank() }
+    }
 }
 
 fn ck(r: CuRes, what: &str) {
@@ -111,6 +161,9 @@ impl Cuda {
             htod: sym!(b"cuMemcpyHtoD_v2\0"),
             memset2d: sym!(b"cuMemsetD2D8_v2\0"),
             ctx_push: sym!(b"cuCtxPushCurrent_v2\0"),
+            memcpy2d: sym!(b"cuMemcpy2DAsync_v2\0"),
+            sync: sym!(b"cuCtxSynchronize\0"),
+            free: sym!(b"cuMemFree_v2\0"),
             _lib: lib,
         }
     }
@@ -137,6 +190,9 @@ macro_rules! args {
     ($($v:expr),* $(,)?) => { [$(&mut $v as *mut _ as *mut c_void),*] };
 }
 
+mod ass;
+mod burn;
+
 // ------------------------------------------------------------------ helpers
 
 fn fail(msg: &str) -> ! {
@@ -154,6 +210,21 @@ fn av(r: c_int, what: &str) -> c_int {
     }
     r
 }
+
+/// Hand `pkt` to the decoder. True when it is not taken yet (EAGAIN: the
+/// decoder wants its decoded frames received first), so the caller keeps the
+/// packet and sends it again; dropping it would lose its frame.
+unsafe fn send_packet(dctx: *mut ff::AVCodecContext, pkt: *mut ff::AVPacket) -> bool {
+    let r = ff::avcodec_send_packet(dctx, pkt);
+    if r == ff::AVERROR(ff::EAGAIN) {
+        return true;
+    }
+    av(r, "decode");
+    false
+}
+
+/// How many 1 ms waits a draining decoder gets before the run gives up.
+const DRAIN_WAITS: u32 = 30_000;
 
 fn cs(s: &str) -> CString {
     CString::new(s).unwrap_or_else(|_| fail("string with NUL"))
@@ -260,6 +331,11 @@ struct Scratch {
 fn main() {
     std::panic::set_hook(Box::new(|info| fail(&format!("panic: {info}"))));
     let a: Vec<String> = std::env::args().collect();
+    if a.len() == 3 && a[1] == "burn" {
+        let frames = burn::main(&a[2]);
+        eprintln!("osrender: {frames} frames");
+        unsafe { _exit(0) };
+    }
     if a.len() != 4 {
         eprintln!("usage: osrender <input> <plan.json> <output>");
         unsafe { _exit(2) };
@@ -396,16 +472,21 @@ unsafe fn run(input: &str, plan: &Plan, output: &str) -> usize {
 
     let mut flushing = false;
     let mut done = false;
+    let mut held = false;
+    let mut drain_waits = 0u32;
     while !done {
         if !flushing {
-            if ff::av_read_frame(ictx, pkt) < 0 {
+            if !held && ff::av_read_frame(ictx, pkt) < 0 {
                 flushing = true;
                 ff::avcodec_send_packet(dctx, null());
             } else {
+                held = false;
                 if (*pkt).stream_index == vidx {
-                    av(ff::avcodec_send_packet(dctx, pkt), "decode");
+                    held = send_packet(dctx, pkt);
                 }
-                ff::av_packet_unref(pkt);
+                if !held {
+                    ff::av_packet_unref(pkt);
+                }
             }
         }
         loop {
@@ -417,7 +498,13 @@ unsafe fn run(input: &str, plan: &Plan, output: &str) -> usize {
             if r < 0 {
                 av(r, "decode");
                 if flushing {
-                    done = true;
+                    // Draining: EAGAIN here only means the last frames are
+                    // not out of the card yet; EOF ends the stream.
+                    drain_waits += 1;
+                    if drain_waits > DRAIN_WAITS {
+                        fail("decoder did not finish draining");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 break;
             }
